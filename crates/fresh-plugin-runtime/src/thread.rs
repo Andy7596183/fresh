@@ -1767,15 +1767,27 @@ async fn load_plugins_from_dir_with_config_internal(
                             .and_then(|s| s.to_str())
                             .unwrap_or("unknown")
                             .to_string();
-                        prepared.push((name, prepare_plugin(path)));
+                        prepared.push((index, name, prepare_plugin(path)));
                     }
                     prepared
                 })
             })
             .collect();
-        handles
+
+        // Restore `paths` order. Plugin names are file stems, so `foo.ts` and
+        // `foo.js` in the same directory both prepare as "foo" and the later
+        // one wins the `prepared_map` insert below. That is arbitrary either
+        // way, but it used to be *stably* arbitrary; work-stealing would
+        // otherwise let the winner change between runs of an unchanged
+        // directory.
+        let mut collected: Vec<_> = handles
             .into_iter()
             .flat_map(|handle| handle.join().unwrap())
+            .collect();
+        collected.sort_by_key(|(index, _, _)| *index);
+        collected
+            .into_iter()
+            .map(|(_, name, result)| (name, result))
             .collect()
     });
     let prep_elapsed = prep_start.elapsed();

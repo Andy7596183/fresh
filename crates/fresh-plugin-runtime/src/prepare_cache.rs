@@ -176,3 +176,55 @@ fn write_atomic(dir: &Path, final_path: &Path, key: &str, kind: &str, bytes: &[u
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::key;
+
+    /// The whole safety argument for this cache is that the key changes
+    /// whenever the prepared output would. These pin that down; the
+    /// filesystem half is failure-safe by construction (a missing or
+    /// unreadable entry is a miss) and is left to the integration path.
+    const TS: &str = "plugin.ts";
+
+    #[test]
+    fn javascript_is_not_cached() {
+        // Only the TypeScript path pays for oxc, and a `.js` plugin's
+        // "transpile" is the source itself.
+        assert!(key("const editor = getEditor();", "plugin.js").is_none());
+    }
+
+    #[test]
+    fn es_imports_are_not_cached() {
+        // Bundled from an import graph this key never sees, so a hit would
+        // survive an edit to the imported file.
+        assert!(key("import { Finder } from \"./lib/finder.ts\";\n", TS).is_none());
+    }
+
+    #[test]
+    fn plain_typescript_is_cached() {
+        assert!(key("const x: number = 1;", TS).is_some());
+    }
+
+    #[test]
+    fn same_input_gives_same_key() {
+        assert_eq!(key("const x: number = 1;", TS), key("const x: number = 1;", TS));
+    }
+
+    #[test]
+    fn edited_source_gives_a_different_key() {
+        assert_ne!(key("const x: number = 1;", TS), key("const x: number = 2;", TS));
+    }
+
+    #[test]
+    fn one_byte_of_whitespace_gives_a_different_key() {
+        assert_ne!(key("const x = 1;", TS), key("const x = 1; ", TS));
+    }
+
+    #[test]
+    fn filename_is_part_of_the_key() {
+        // oxc is handed the filename, so two plugins with identical bodies
+        // must not share an entry.
+        assert_ne!(key("const x = 1;", "a.ts"), key("const x = 1;", "b.ts"));
+    }
+}
