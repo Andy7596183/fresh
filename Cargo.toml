@@ -75,11 +75,27 @@ lsp-types = "0.97"
 ts-rs = { version = "12.0", features = ["serde_json", "no-serde-warnings"] }
 # Add more as needed during refactor
 
+# Optimize the shipped editor for speed.
+#
+# `opt-level = "z"` used to be set here, which bought ~26% off the binary at a
+# cost that was never measured: it is the *most* size-biased level LLVM has, so
+# it suppresses vectorization and most inlining across every hot path in the
+# editor — the piece tree, the wrap/viewport model, syntax highlighting, and
+# the render diff.
+#
+# It also reached beyond Rust. `cc` maps `OPT_LEVEL` straight onto the C
+# compiler, so `z` built the QuickJS interpreter (`rquickjs-sys`) and the
+# oxc-based TypeScript transpile for size as well — the two costs that dominate
+# start-up, since every launch executes ~86 plugins through QuickJS.
+#
+# Users who want the small binary have two better-targeted knobs that still
+# work: the `min-size` profile below, and the feature trimming documented in
+# CONTRIBUTING.md.
 [profile.release]
 debug = 0
 lto = "fat"
 codegen-units = 1
-opt-level = "z"
+opt-level = 3
 
 # The profile that 'dist' will build with
 [profile.dist]
@@ -87,8 +103,8 @@ inherits = "release"
 
 # Size-optimized profile for producing a minimal `fresh` binary.
 #
-# Inherits everything from `release` (opt-level = "z", fat LTO,
-# codegen-units = 1, no debug info) and adds the two flags that trade a
+# Inherits fat LTO and codegen-units = 1 from `release`, overrides its
+# speed-biased `opt-level` back to `z`, and adds the two flags that trade a
 # little runtime/ergonomics for a smaller binary:
 #
 #   * panic = "abort" — drops the unwinding tables and landing pads. The
@@ -106,6 +122,7 @@ inherits = "release"
 # keeping syntect-based highlighting. See `crates/fresh-editor/Cargo.toml`.
 [profile.min-size]
 inherits = "release"
+opt-level = "z"
 panic = "abort"
 strip = true
 

@@ -19,13 +19,18 @@ When it is disabled (the default), no windowing or GPU crates are compiled.
 
 ## Build Profiles & Binary Size
 
-The default `release` build optimizes for size already (`opt-level = "z"`, fat
-LTO, `codegen-units = 1`). Two extra knobs are available for producing a
-**minimal `fresh` binary** without affecting the normal release:
+The default `release` build optimizes for speed (`opt-level = 3`, fat LTO,
+`codegen-units = 1`). `opt-level` reaches past Rust: `cc` forwards it to the C
+compiler, so it also sets how `rquickjs-sys` (the QuickJS interpreter that runs
+every plugin at start-up) and the tree-sitter grammars are built.
+
+Two knobs are available for producing a **minimal `fresh` binary** without
+affecting the normal release:
 
 1. **`min-size` profile** (`[profile.min-size]` in the root `Cargo.toml`)
-   inherits `release` and additionally sets `panic = "abort"` (drops unwinding
-   tables) and `strip = true` (strips symbols + debuginfo).
+   inherits `release`, puts `opt-level` back to `"z"`, and additionally sets
+   `panic = "abort"` (drops unwinding tables) and `strip = true` (strips
+   symbols + debuginfo).
 
 2. **Feature trimming.** The size-relevant features on `fresh-editor` are:
    - `plugins` / `embed-plugins` — the QuickJS plugin runtime and the plugins
