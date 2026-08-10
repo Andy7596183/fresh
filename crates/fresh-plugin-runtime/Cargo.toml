@@ -27,6 +27,9 @@ oxc_parser.workspace = true
 oxc_codegen.workspace = true
 oxc_span.workspace = true
 oxc_diagnostics.workspace = true
+# Content-addressed cache for the TS→JS prepare step (see `prepare_cache`).
+dirs = "6.0"
+sha2 = "0.10"
 
 # rquickjs-sys has no pre-generated bindings for FreeBSD
 [target.'cfg(target_os = "freebsd")'.dependencies]
