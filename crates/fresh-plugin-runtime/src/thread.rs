@@ -1390,9 +1390,9 @@ fn prepare_plugin(path: &Path) -> Result<PreparedPlugin> {
     // Both oxc passes below are pure functions of (source, filename), and they
     // are the bulk of start-up's CPU: nothing about them changes between two
     // launches of an unedited plugin. Serve them from disk when we can.
-    let cacheable = crate::prepare_cache::is_cacheable(&source, filename);
-    if cacheable {
-        if let Some(hit) = crate::prepare_cache::load(&source, filename) {
+    let cache_key = crate::prepare_cache::key(&source, filename);
+    if let Some(key) = &cache_key {
+        if let Some(hit) = crate::prepare_cache::load(key) {
             return Ok(PreparedPlugin {
                 name: plugin_name,
                 path: path.to_path_buf(),
@@ -1455,10 +1455,8 @@ fn prepare_plugin(path: &Path) -> Result<PreparedPlugin> {
     // Only a complete result is published: an entry without declarations
     // would silently suppress the isolated-declarations warning on every
     // later launch.
-    if cacheable {
-        if let Some(dts) = declarations.as_deref() {
-            crate::prepare_cache::store(&source, filename, &js_code, dts);
-        }
+    if let (Some(key), Some(dts)) = (&cache_key, declarations.as_deref()) {
+        crate::prepare_cache::store(key, &js_code, dts);
     }
 
     Ok(PreparedPlugin {

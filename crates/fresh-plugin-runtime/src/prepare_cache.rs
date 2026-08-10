@@ -43,14 +43,21 @@ pub(crate) struct Cached {
     pub declarations: String,
 }
 
-/// True when `filename`/`source` describe a plugin whose prepare output is a
-/// pure function of this one file.
+/// Content key for a plugin's prepare result, or `None` when the result is not
+/// a pure function of this one file and therefore must not be cached.
 ///
 /// A plugin with ES imports is bundled from its entire import graph, so its
 /// JavaScript depends on files this key never sees; caching it under a hash of
 /// the entry point alone would serve stale output after an edit to `lib/`.
-pub(crate) fn is_cacheable(source: &str, filename: &str) -> bool {
-    filename.ends_with(".ts") && !fresh_parser_js::has_es_imports(source)
+///
+/// Callers take the key before transpiling — the source string is consumed by
+/// the non-TypeScript path — and then use it for both halves of the round
+/// trip.
+pub(crate) fn key(source: &str, filename: &str) -> Option<String> {
+    if !filename.ends_with(".ts") || fresh_parser_js::has_es_imports(source) {
+        return None;
+    }
+    Some(digest(source, filename))
 }
 
 /// Cache root, resolved once. `None` disables caching for the process.
@@ -72,9 +79,9 @@ fn cache_dir() -> Option<&'static PathBuf> {
     .as_ref()
 }
 
-/// Content key for a prepare result. SHA-256 rather than a fast hash because a
-/// collision here would silently execute another plugin's code.
-fn key(source: &str, filename: &str) -> String {
+/// SHA-256 rather than a fast hash because a collision here would silently
+/// execute another plugin's code.
+fn digest(source: &str, filename: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(FORMAT_VERSION.to_le_bytes());
     hasher.update(env!("CARGO_PKG_VERSION").as_bytes());
@@ -99,9 +106,9 @@ fn paths(dir: &Path, key: &str) -> (PathBuf, PathBuf) {
 
 /// Look up a previously prepared plugin. Both halves must be present: a
 /// half-written pair is treated as a miss.
-pub(crate) fn load(source: &str, filename: &str) -> Option<Cached> {
+pub(crate) fn load(key: &str) -> Option<Cached> {
     let dir = cache_dir()?;
-    let (js_path, dts_path) = paths(dir, &key(source, filename));
+    let (js_path, dts_path) = paths(dir, key);
 
     let js_code = std::fs::read_to_string(js_path).ok()?;
     let declarations = std::fs::read_to_string(dts_path).ok()?;
@@ -119,17 +126,16 @@ pub(crate) fn load(source: &str, filename: &str) -> Option<Cached> {
 /// never observes a partially written entry and two processes preparing the
 /// same plugin cannot interleave. Errors are logged at debug and dropped —
 /// a cache that cannot be written is not a reason to fail a launch.
-pub(crate) fn store(source: &str, filename: &str, js_code: &str, declarations: &str) {
+pub(crate) fn store(key: &str, js_code: &str, declarations: &str) {
     let Some(dir) = cache_dir() else {
         return;
     };
-    let key = key(source, filename);
-    let (js_path, dts_path) = paths(dir, &key);
+    let (js_path, dts_path) = paths(dir, key);
 
     // The declarations half lands first: `load` requires both, so publishing
     // the `.js` last means the pair becomes visible only when it is complete.
-    if write_atomic(dir, &dts_path, &key, "dts", declarations.as_bytes()) {
-        write_atomic(dir, &js_path, &key, "js", js_code.as_bytes());
+    if write_atomic(dir, &dts_path, key, "dts", declarations.as_bytes()) {
+        write_atomic(dir, &js_path, key, "js", js_code.as_bytes());
     }
 }
 
