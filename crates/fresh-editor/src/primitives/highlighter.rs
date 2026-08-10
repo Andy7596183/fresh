@@ -153,20 +153,8 @@ impl Highlighter {
                 && cache.range.end >= viewport_end
                 && self.last_buffer_len == buffer.len()
             {
-                // Cache hit! Filter spans to the requested range and resolve colors from theme
-                return cache
-                    .spans
-                    .iter()
-                    .filter(|span| {
-                        span.range.start < viewport_end && span.range.end > viewport_start
-                    })
-                    .map(|span| HighlightSpan {
-                        range: span.range.clone(),
-                        color: highlight_color(span.category, theme),
-                        bg: None,
-                        category: Some(span.category),
-                    })
-                    .collect();
+                // Cache hit! Resolve colors from the theme for the visible window.
+                return Self::resolve(&cache.spans, viewport_start, viewport_end, theme);
             }
         }
 
@@ -260,25 +248,55 @@ impl Highlighter {
             }
         }
 
-        // Update cache
+        // Cache first, then serve the frame from the cache. Keeping a copy for
+        // the cache used to mean cloning the whole span vector — a second
+        // allocation the size of the file's highlighting, on every re-parse,
+        // i.e. on every edit.
         self.cache = Some(HighlightCache {
             range: parse_range,
-            spans: cached_spans.clone(),
+            spans: cached_spans,
         });
         self.last_buffer_len = buffer.len();
 
-        // Filter to requested viewport and resolve colors from theme
-        cached_spans
-            .into_iter()
-            .filter(|span| span.range.start < viewport_end && span.range.end > viewport_start)
-            .map(|span| {
-                let cat = span.category;
-                HighlightSpan {
-                    range: span.range,
-                    color: highlight_color(cat, theme),
-                    bg: None,
-                    category: Some(cat),
-                }
+        let cache = self
+            .cache
+            .as_ref()
+            .expect("cache was just populated on the line above");
+        Self::resolve(&cache.spans, viewport_start, viewport_end, theme)
+    }
+
+    /// Resolve the cached spans overlapping `[viewport_start, viewport_end)`
+    /// into themed spans.
+    ///
+    /// `spans` is sorted and non-overlapping: tree-sitter emits `Source`
+    /// events as an increasing partition of the parsed text, and this vector
+    /// keeps a subsequence of them in that order. So the overlapping window is
+    /// found with two binary searches rather than by testing every span.
+    ///
+    /// That distinction is the whole point. Any buffer under `MAX_PARSE_BYTES`
+    /// is parsed and cached in full, so the naive scan walked every span in
+    /// the file to paint the ~40 lines on screen — on every frame, for every
+    /// split, while typing and scrolling.
+    fn resolve(
+        spans: &[CachedSpan],
+        viewport_start: usize,
+        viewport_end: usize,
+        theme: &Theme,
+    ) -> Vec<HighlightSpan> {
+        let first = spans.partition_point(|span| span.range.end <= viewport_start);
+        // Clamped because an inverted viewport would otherwise slice backwards
+        // and panic.
+        let last = spans
+            .partition_point(|span| span.range.start < viewport_end)
+            .max(first);
+
+        spans[first..last]
+            .iter()
+            .map(|span| HighlightSpan {
+                range: span.range.clone(),
+                color: highlight_color(span.category, theme),
+                bg: None,
+                category: Some(span.category),
             })
             .collect()
     }
