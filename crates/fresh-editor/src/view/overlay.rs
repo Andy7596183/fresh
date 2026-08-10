@@ -615,8 +615,19 @@ impl OverlayManager {
     /// Returns overlays with their resolved byte ranges.
     ///
     /// # Performance
-    /// - Old approach: O(N * M) where N = positions to check, M = overlay count
-    /// - This approach: O(log M + k) where k = overlays in viewport (typically 2-10)
+    ///
+    /// Better than `at_position()` per character, but not the O(log M + k) this
+    /// once claimed: the marker query is only an index for resolving positions,
+    /// and the visibility test below still visits **every** overlay in the
+    /// buffer. Overlays whose markers fall outside the viewport cost an
+    /// O(log n) `get_position` walk each, so the real cost is O(M log n) per
+    /// call — per frame, per split.
+    ///
+    /// That is fine while M is small, and it is not: LSP semantic tokens are
+    /// stored as overlays, and a confirmed search adds one per match. Making
+    /// this genuinely sub-linear needs an interval index over the overlays
+    /// themselves, so an overlay that *spans* the viewport with both markers
+    /// outside it can still be found without resolving every candidate.
     pub fn query_viewport(
         &self,
         start: usize,
@@ -655,6 +666,21 @@ impl OverlayManager {
                 // a large diff hunk. The overlap test below decides visibility.
                 let start_pos =
                     start_in_vp.or_else(|| marker_list.get_position(overlay.start_marker))?;
+
+                // Resolve the end only when the start leaves the overlay in
+                // play. `get_position` is an O(log n) walk to the tree root
+                // through `Rc`/`RefCell`, and this loop visits every overlay in
+                // the buffer — thousands of them once LSP semantic tokens (which
+                // are stored as overlays) or a search have populated it. An
+                // overlay starting past the viewport is excluded by both arms of
+                // the test below, so its end marker never needs resolving.
+                //
+                // Strictly greater: a zero-width overlay sitting exactly on
+                // `end` is included by the zero-width arm.
+                if start_pos > end {
+                    return None;
+                }
+
                 let end_pos = end_in_vp.or_else(|| marker_list.get_position(overlay.end_marker))?;
 
                 let range = start_pos..end_pos;
