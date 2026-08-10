@@ -1387,6 +1387,23 @@ fn prepare_plugin(path: &Path) -> Result<PreparedPlugin> {
     // Extract dependencies before transpilation
     let dependencies = fresh_parser_js::extract_plugin_dependencies(&source);
 
+    // Both oxc passes below are pure functions of (source, filename), and they
+    // are the bulk of start-up's CPU: nothing about them changes between two
+    // launches of an unedited plugin. Serve them from disk when we can.
+    let cacheable = crate::prepare_cache::is_cacheable(&source, filename);
+    if cacheable {
+        if let Some(hit) = crate::prepare_cache::load(&source, filename) {
+            return Ok(PreparedPlugin {
+                name: plugin_name,
+                path: path.to_path_buf(),
+                js_code: hit.js_code,
+                i18n: read_i18n(path),
+                dependencies,
+                declarations: Some(hit.declarations),
+            });
+        }
+    }
+
     // Emit `.d.ts` via oxc's isolated-declarations before the
     // transpile step consumes `source`. We want the raw TS (every
     // `export type`, `export interface`, and `declare global` block
@@ -1435,24 +1452,34 @@ fn prepare_plugin(path: &Path) -> Result<PreparedPlugin> {
         source
     };
 
-    // Load accompanying .i18n.json file
-    let i18n_path = path.with_extension("i18n.json");
-    let i18n = if i18n_path.exists() {
-        std::fs::read_to_string(&i18n_path)
-            .ok()
-            .and_then(|content| serde_json::from_str(&content).ok())
-    } else {
-        None
-    };
+    // Only a complete result is published: an entry without declarations
+    // would silently suppress the isolated-declarations warning on every
+    // later launch.
+    if cacheable {
+        if let Some(dts) = declarations.as_deref() {
+            crate::prepare_cache::store(&source, filename, &js_code, dts);
+        }
+    }
 
     Ok(PreparedPlugin {
         name: plugin_name,
         path: path.to_path_buf(),
         js_code,
-        i18n,
+        i18n: read_i18n(path),
         dependencies,
         declarations,
     })
+}
+
+/// Load a plugin's accompanying `.i18n.json`, if it has one.
+fn read_i18n(path: &Path) -> Option<HashMap<String, HashMap<String, String>>> {
+    let i18n_path = path.with_extension("i18n.json");
+    if !i18n_path.exists() {
+        return None;
+    }
+    std::fs::read_to_string(&i18n_path)
+        .ok()
+        .and_then(|content| serde_json::from_str(&content).ok())
 }
 
 /// Execute a pre-prepared plugin in QuickJS. This is the serial phase —
@@ -1714,23 +1741,44 @@ async fn load_plugins_from_dir_with_config_internal(
     // All I/O and CPU-bound work happens here, concurrently across threads.
     let prep_start = std::time::Instant::now();
     let paths: Vec<std::path::PathBuf> = enabled_plugins.iter().map(|(_, p)| p.clone()).collect();
+    // One worker per core, not one per plugin. A full install used to spawn
+    // ~90 OS threads on a machine that can run twelve of them, paying a
+    // create/join plus a reserved stack for each before they all queued up on
+    // the same cores anyway. Workers pull from a shared cursor instead of
+    // taking a fixed slice, so one slow plugin cannot strand a worker.
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(paths.len().max(1));
+    let cursor = std::sync::atomic::AtomicUsize::new(0);
+
     let prepared_results: Vec<(String, Result<PreparedPlugin>)> = std::thread::scope(|scope| {
-        let handles: Vec<_> = paths
-            .iter()
-            .map(|path| {
-                let path = path.clone();
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                let cursor = &cursor;
+                let paths = paths.as_slice();
                 scope.spawn(move || {
-                    let name = path
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("unknown")
-                        .to_string();
-                    let result = prepare_plugin(&path);
-                    (name, result)
+                    let mut prepared = Vec::new();
+                    loop {
+                        let index = cursor.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(path) = paths.get(index) else {
+                            break;
+                        };
+                        let name = path
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("unknown")
+                            .to_string();
+                        prepared.push((name, prepare_plugin(path)));
+                    }
+                    prepared
                 })
             })
             .collect();
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
+        handles
+            .into_iter()
+            .flat_map(|handle| handle.join().unwrap())
+            .collect()
     });
     let prep_elapsed = prep_start.elapsed();
 
@@ -1751,9 +1799,11 @@ async fn load_plugins_from_dir_with_config_internal(
     }
 
     tracing::info!(
-        "Parallel plugin preparation completed in {:?} ({} plugins)",
+        "Parallel plugin preparation completed in {:?} ({} plugins, {} served from transpile cache, {} workers)",
         prep_elapsed,
-        prepared_map.len()
+        prepared_map.len(),
+        crate::prepare_cache::take_hits(),
+        workers
     );
 
     // Build dependency map from prepared plugins
