@@ -1068,6 +1068,9 @@ impl Editor {
                     // exists — the confirm handler runs after the prompt
                     // is taken and can no longer look it up.
                     | PromptType::LiveGrep
+                    // Same arrangement: the callers picker packs each call
+                    // site's location into the suggestion's `value`.
+                    | PromptType::LspCallers
             ) {
                 // Use the selected suggestion if any
                 if let Some(selected_idx) = prompt.selected_suggestion {
@@ -1367,6 +1370,13 @@ impl Editor {
             | PromptType::SetLineEnding => {
                 if let Some(prompt) = &mut self.active_window_mut().prompt {
                     prompt.filter_suggestions(false);
+                }
+            }
+            PromptType::LspCallers => {
+                // Matches descriptions too, so a query narrows by calling file
+                // (`Service.cs`) as readily as by calling function.
+                if let Some(prompt) = &mut self.active_window_mut().prompt {
+                    prompt.filter_suggestions(true);
                 }
             }
             PromptType::SelectLocale => {

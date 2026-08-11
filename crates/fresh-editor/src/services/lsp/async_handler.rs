@@ -12,8 +12,8 @@
 //! - Uses tokio channels for command/response communication
 
 use crate::services::async_bridge::{
-    AsyncBridge, AsyncMessage, LspMessageType, LspProgressValue, LspSemanticTokensResponse,
-    LspServerStatus,
+    AsyncBridge, AsyncMessage, CallSite, LspMessageType, LspProgressValue,
+    LspSemanticTokensResponse, LspServerStatus,
 };
 use crate::services::process_limits::ProcessLimits;
 use lsp_types::{
@@ -34,7 +34,7 @@ use lsp_types::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{mpsc as std_mpsc, Arc, Mutex};
@@ -58,6 +58,24 @@ const DID_OPEN_GRACE_PERIOD_MS: u64 = 200;
 /// misbehaving server (e.g. one that advertises a capability but never
 /// answers) from leaving features wedged in their loading state forever.
 const DEFAULT_REQUEST_TIMEOUT_MS: u64 = 30_000;
+
+/// Hard bound on the call sites retained for one "show callers" request.
+/// A symbol with more callers than this stopped being navigable by a picker
+/// long before the limit, and the cap is what keeps a pathological response
+/// (a logging helper called from everywhere) from being materialized in full.
+const MAX_CALL_SITES: usize = 1000;
+
+/// `EOY_Member.Services.MemberService` → `MemberService`.
+///
+/// Servers put the caller's enclosing type in `detail` as a fully qualified
+/// name. The leading namespace is the same for nearly every row in a given
+/// list, so it costs a lot of prompt width and distinguishes nothing.
+fn shorten_container(detail: &str) -> String {
+    match detail.rfind('.') {
+        Some(cut) => detail[cut + 1..].to_string(),
+        None => detail.to_string(),
+    }
+}
 
 /// LSP error codes that should not surface as user-visible warnings.
 ///
@@ -100,6 +118,10 @@ fn is_informational_method(method: &str) -> bool {
             | "textDocument/typeDefinition"
             | "textDocument/implementation"
             | "textDocument/references"
+            // "the cursor is not on a callable symbol" is the ordinary
+            // outcome of asking for callers on a keyword or a comment.
+            | "textDocument/prepareCallHierarchy"
+            | "callHierarchy/incomingCalls"
             | "textDocument/documentHighlight"
             | "textDocument/documentSymbol"
             | "textDocument/inlayHint"
@@ -356,15 +378,16 @@ impl LspClientState {
 /// Create common LSP client capabilities with workDoneProgress support
 fn create_client_capabilities() -> ClientCapabilities {
     use lsp_types::{
-        CodeActionClientCapabilities, CodeActionKindLiteralSupport, CodeActionLiteralSupport,
-        CompletionClientCapabilities, DiagnosticClientCapabilities, DiagnosticTag,
-        DiagnosticWorkspaceClientCapabilities, DocumentFormattingClientCapabilities,
-        DocumentHighlightClientCapabilities, DocumentRangeFormattingClientCapabilities,
-        DocumentSymbolClientCapabilities, DynamicRegistrationClientCapabilities,
-        FoldingRangeCapability, FoldingRangeClientCapabilities, FoldingRangeKind,
-        FoldingRangeKindCapability, GeneralClientCapabilities, GotoCapability,
-        HoverClientCapabilities, InlayHintClientCapabilities, InlayHintWorkspaceClientCapabilities,
-        MarkupKind, PublishDiagnosticsClientCapabilities, RenameClientCapabilities,
+        CallHierarchyClientCapabilities, CodeActionClientCapabilities,
+        CodeActionKindLiteralSupport, CodeActionLiteralSupport, CompletionClientCapabilities,
+        DiagnosticClientCapabilities, DiagnosticTag, DiagnosticWorkspaceClientCapabilities,
+        DocumentFormattingClientCapabilities, DocumentHighlightClientCapabilities,
+        DocumentRangeFormattingClientCapabilities, DocumentSymbolClientCapabilities,
+        DynamicRegistrationClientCapabilities, FoldingRangeCapability,
+        FoldingRangeClientCapabilities, FoldingRangeKind, FoldingRangeKindCapability,
+        GeneralClientCapabilities, GotoCapability, HoverClientCapabilities,
+        InlayHintClientCapabilities, InlayHintWorkspaceClientCapabilities, MarkupKind,
+        PublishDiagnosticsClientCapabilities, RenameClientCapabilities,
         SemanticTokensWorkspaceClientCapabilities, SignatureHelpClientCapabilities, TagSupport,
         TextDocumentClientCapabilities, TextDocumentSyncClientCapabilities,
         WorkspaceClientCapabilities, WorkspaceEditClientCapabilities,
@@ -447,6 +470,9 @@ fn create_client_capabilities() -> ClientCapabilities {
                 link_support: Some(true),
             }),
             references: Some(DynamicRegistrationClientCapabilities {
+                dynamic_registration: Some(true),
+            }),
+            call_hierarchy: Some(CallHierarchyClientCapabilities {
                 dynamic_registration: Some(true),
             }),
             document_highlight: Some(DocumentHighlightClientCapabilities {
@@ -657,6 +683,10 @@ fn extract_capability_summary(caps: &ServerCapabilities) -> ServerCapabilitySumm
             lsp_types::OneOf::Left(v) => *v,
             lsp_types::OneOf::Right(_) => true,
         }),
+        call_hierarchy: bool_or_options(&caps.call_hierarchy_provider, |p| match p {
+            lsp_types::CallHierarchyServerCapability::Simple(v) => *v,
+            lsp_types::CallHierarchyServerCapability::Options(_) => true,
+        }),
         document_formatting: bool_or_options(&caps.document_formatting_provider, |p| match p {
             lsp_types::OneOf::Left(v) => *v,
             lsp_types::OneOf::Right(_) => true,
@@ -768,6 +798,14 @@ enum LspCommand {
 
     /// Request go-to-implementation
     Implementation {
+        request_id: u64,
+        uri: Uri,
+        line: u32,
+        character: u32,
+    },
+
+    /// Request the incoming half of the call hierarchy ("who calls this?")
+    IncomingCalls {
         request_id: u64,
         uri: Uri,
         line: u32,
@@ -1675,6 +1713,158 @@ impl LspState {
                 Err(e)
             }
         }
+    }
+
+    /// Handle an incoming-calls ("who calls this?") request.
+    ///
+    /// Two round trips, never a tree: `textDocument/prepareCallHierarchy` to
+    /// resolve the symbol under the cursor, then `callHierarchy/incomingCalls`
+    /// for each prepared item. Recursive expansion is what makes call-hierarchy
+    /// views slow, and it is not what "show callers" asks.
+    ///
+    /// The nested response is flattened to one entry per call site here, on the
+    /// LSP task, so the server's JSON and the intermediate `lsp_types` structs
+    /// are dropped before anything crosses the channel.
+    async fn handle_incoming_calls(
+        &self,
+        request_id: u64,
+        uri: Uri,
+        line: u32,
+        character: u32,
+        pending: &PendingRequests,
+    ) -> Result<(), String> {
+        use lsp_types::{
+            CallHierarchyIncomingCall, CallHierarchyIncomingCallsParams, CallHierarchyItem,
+            CallHierarchyPrepareParams,
+        };
+
+        tracing::trace!(
+            "LSP: incoming-calls request at {}:{}:{}",
+            uri.as_str(),
+            line,
+            character
+        );
+
+        let prepare_params = CallHierarchyPrepareParams {
+            text_document_position_params: Self::text_document_position(uri, line, character),
+            work_done_progress_params: WorkDoneProgressParams::default(),
+        };
+
+        let prepared = match self
+            .send_request_sequential::<_, Value>(
+                "textDocument/prepareCallHierarchy",
+                Some(prepare_params),
+                pending,
+            )
+            .await
+        {
+            Ok(result) => {
+                serde_json::from_value::<Vec<CallHierarchyItem>>(result).unwrap_or_default()
+            }
+            Err(e) => {
+                tracing::debug!("prepareCallHierarchy failed: {}", e);
+                self.send_empty_incoming_calls(request_id);
+                return Err(e);
+            }
+        };
+
+        let Some(symbol) = prepared.first().map(|item| item.name.clone()) else {
+            self.send_empty_incoming_calls(request_id);
+            return Ok(());
+        };
+
+        let mut call_sites: Vec<CallSite> = Vec::new();
+        // A call site can be reported by more than one prepared item — C#
+        // partial declarations and overload sets both do this — so identity is
+        // the position, not the order it arrived in.
+        let mut seen: HashSet<(String, u32, u32)> = HashSet::new();
+
+        'outer: for item in prepared {
+            if call_sites.len() >= MAX_CALL_SITES {
+                break;
+            }
+
+            let incoming = match self
+                .send_request_sequential::<_, Value>(
+                    "callHierarchy/incomingCalls",
+                    Some(CallHierarchyIncomingCallsParams {
+                        item,
+                        work_done_progress_params: WorkDoneProgressParams::default(),
+                        partial_result_params: PartialResultParams::default(),
+                    }),
+                    pending,
+                )
+                .await
+            {
+                Ok(result) => serde_json::from_value::<Vec<CallHierarchyIncomingCall>>(result)
+                    .unwrap_or_default(),
+                Err(e) => {
+                    tracing::debug!("incomingCalls failed: {}", e);
+                    self.send_empty_incoming_calls(request_id);
+                    return Err(e);
+                }
+            };
+
+            for call in incoming {
+                let from = call.from;
+                let container = from
+                    .detail
+                    .as_deref()
+                    .map(shorten_container)
+                    .unwrap_or_default();
+
+                // `from_ranges` is the list of individual calls inside that
+                // caller. Servers are allowed to send none, in which case the
+                // caller's own name position is the best anchor available.
+                let positions: Vec<lsp_types::Position> = if call.from_ranges.is_empty() {
+                    vec![from.selection_range.start]
+                } else {
+                    call.from_ranges.iter().map(|r| r.start).collect()
+                };
+
+                for position in positions {
+                    if call_sites.len() >= MAX_CALL_SITES {
+                        tracing::info!(
+                            "incoming-calls response truncated at {} call sites",
+                            MAX_CALL_SITES
+                        );
+                        break 'outer;
+                    }
+                    if !seen.insert((
+                        from.uri.as_str().to_string(),
+                        position.line,
+                        position.character,
+                    )) {
+                        continue;
+                    }
+                    call_sites.push(CallSite {
+                        name: from.name.clone(),
+                        container: container.clone(),
+                        uri: from.uri.clone(),
+                        line: position.line,
+                        character: position.character,
+                    });
+                }
+            }
+        }
+
+        let _ = self.async_tx.send(AsyncMessage::LspIncomingCalls {
+            request_id,
+            symbol,
+            call_sites,
+        });
+        Ok(())
+    }
+
+    /// Report "no callers" for a request that could not produce any, so the
+    /// main loop always clears its pending slot instead of leaving the feature
+    /// wedged until the next request.
+    fn send_empty_incoming_calls(&self, request_id: u64) {
+        let _ = self.async_tx.send(AsyncMessage::LspIncomingCalls {
+            request_id,
+            symbol: String::new(),
+            call_sites: Vec::new(),
+        });
     }
 
     /// Handle rename request
@@ -3398,6 +3588,26 @@ impl LspTask {
                         });
                     }
                 }
+                LspCommand::IncomingCalls {
+                    request_id,
+                    uri,
+                    line,
+                    character,
+                } => {
+                    if initialized {
+                        tracing::info!("Processing IncomingCalls request for {}", uri.as_str());
+                        spawn_request!(state, pending, |s, p| s
+                            .handle_incoming_calls(request_id, uri, line, character, &p)
+                            .await);
+                    } else {
+                        tracing::trace!("LSP not initialized, sending empty call sites");
+                        let _ = state.async_tx.send(AsyncMessage::LspIncomingCalls {
+                            request_id,
+                            symbol: String::new(),
+                            call_sites: vec![],
+                        });
+                    }
+                }
                 LspCommand::Rename {
                     request_id,
                     uri,
@@ -4859,6 +5069,24 @@ impl LspHandle {
             .map_err(|_| "Failed to send implementation command".to_string())
     }
 
+    /// Request the incoming call hierarchy ("who calls this?")
+    pub fn incoming_calls(
+        &self,
+        request_id: u64,
+        uri: Uri,
+        line: u32,
+        character: u32,
+    ) -> Result<(), String> {
+        self.command_tx
+            .try_send(LspCommand::IncomingCalls {
+                request_id,
+                uri,
+                line,
+                character,
+            })
+            .map_err(|_| "Failed to send incoming_calls command".to_string())
+    }
+
     /// Request rename
     pub fn rename(
         &self,
@@ -5248,6 +5476,25 @@ mod tests {
     /// A `workspace/configuration` request item asking for `section`.
     fn config_item(section: &str) -> Value {
         serde_json::json!({ "section": section })
+    }
+
+    #[test]
+    fn call_hierarchy_container_keeps_only_the_last_segment() {
+        // Servers report the caller's enclosing type as a fully qualified
+        // name. Every row of a call list shares the namespace prefix, so it
+        // costs prompt width and distinguishes nothing.
+        assert_eq!(
+            shorten_container("EOY_Member.Services.MemberService"),
+            "MemberService"
+        );
+        // Nothing to strip.
+        assert_eq!(shorten_container("MemberService"), "MemberService");
+        // Degenerate shapes must not panic or slice mid-name.
+        assert_eq!(shorten_container(""), "");
+        assert_eq!(shorten_container("Trailing."), "");
+        // Multi-byte names: the cut is at a `.`, so it is always on a char
+        // boundary, but the tail must survive intact.
+        assert_eq!(shorten_container("模組.會員服務"), "會員服務");
     }
 
     #[test]

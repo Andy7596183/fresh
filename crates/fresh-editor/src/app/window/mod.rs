@@ -396,6 +396,14 @@ pub struct Window {
     pub pending_implementation_request: Option<u64>,
     pub pending_implementation_symbol: String,
 
+    /// Pending LSP incoming-calls ("show callers") request id.
+    ///
+    /// No symbol is cached alongside it: unlike references and
+    /// implementation, the call-hierarchy response names the prepared symbol
+    /// itself, so the title comes from the server rather than from whatever
+    /// word was under the cursor when the request went out.
+    pub pending_incoming_calls_request: Option<u64>,
+
     /// Pending LSP signature-help request id.
     pub pending_signature_help_request: Option<u64>,
 
@@ -2152,6 +2160,7 @@ impl Window {
             pending_references_symbol: String::new(),
             pending_implementation_request: None,
             pending_implementation_symbol: String::new(),
+            pending_incoming_calls_request: None,
             pending_signature_help_request: None,
             pending_code_actions_requests: std::collections::HashSet::new(),
             pending_code_actions_server_names: std::collections::HashMap::new(),

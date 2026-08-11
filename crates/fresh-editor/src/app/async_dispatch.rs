@@ -248,6 +248,17 @@ impl Editor {
                         tracing::error!("Error handling references response: {}", e);
                     }
                 }
+                AsyncMessage::LspIncomingCalls {
+                    request_id,
+                    symbol,
+                    call_sites,
+                } => {
+                    if let Err(e) =
+                        self.handle_incoming_calls_response(request_id, symbol, call_sites)
+                    {
+                        tracing::error!("Error handling incoming calls response: {}", e);
+                    }
+                }
                 AsyncMessage::LspSignatureHelp {
                     request_id,
                     signature_help,

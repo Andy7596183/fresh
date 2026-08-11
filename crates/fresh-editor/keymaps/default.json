@@ -844,6 +844,13 @@
       "when": "normal"
     },
     {
+      "key": "F12",
+      "modifiers": ["alt"],
+      "action": "lsp_show_callers",
+      "args": {},
+      "when": "normal"
+    },
+    {
       "key": ".",
       "modifiers": ["alt"],
       "action": "lsp_code_actions",

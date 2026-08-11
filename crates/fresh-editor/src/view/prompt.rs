@@ -43,6 +43,12 @@ pub enum PromptType {
     /// frame instead of on the bottom minibuffer row, leaving the
     /// underlying split tree untouched.
     LiveGrep,
+    /// Pick one of the call sites of the symbol under the cursor.
+    ///
+    /// Filtered client-side against the pre-built suggestion list (no second
+    /// LSP round trip per keystroke); each suggestion carries its target as
+    /// `path:line:col` in `value`, the same convention Live Grep uses.
+    LspCallers,
     /// Go to a specific line number
     GotoLine,
     /// Go to a specific byte offset (large file without line index scan)

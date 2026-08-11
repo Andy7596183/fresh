@@ -166,6 +166,8 @@ pub enum LspFeature {
     Implementation,
     /// Find references (exclusive)
     References,
+    /// Call hierarchy — prepare plus incoming calls (exclusive)
+    CallHierarchy,
     /// Document formatting and range formatting (exclusive)
     Format,
     /// Rename and prepare rename (exclusive)

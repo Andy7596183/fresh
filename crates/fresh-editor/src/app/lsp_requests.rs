@@ -24,6 +24,19 @@ use crate::types::LspFeature;
 
 use super::{Editor, SemanticTokenRangeRequest};
 
+/// Outcome of [`Editor::jump_to_lsp_location`].
+///
+/// Deliberately not a `bool`: the failure arm has *already* told the user what
+/// happened (the target is a `jdt://` document, the file could not be opened,
+/// …), so a caller that treats it as "no jump" must stay quiet rather than
+/// overwrite that message with its own.
+pub(crate) enum LspJump {
+    /// The cursor landed in `path` at 0-indexed `line`.
+    Jumped { path: String, line: usize },
+    /// Nothing was opened; a status message explaining why is already set.
+    Handled,
+}
+
 /// Ensure every line in a docstring is separated by a blank line.
 ///
 /// LSP documentation (e.g. from pyright) often uses single newlines between
@@ -266,8 +279,28 @@ impl Editor {
         }
 
         // For now, just jump to the first location
-        let location = &locations[0];
+        if let LspJump::Jumped { path, line } = self.jump_to_lsp_location(&locations[0]) {
+            self.active_window_mut().status_message =
+                Some(t!("lsp.jumped_to_definition", path = path, line = line + 1).to_string());
+        }
 
+        Ok(())
+    }
+
+    /// Move the cursor to an LSP-reported location, opening the target buffer
+    /// if it isn't already.
+    ///
+    /// This is the single navigation path behind every "go to a place the
+    /// language server named" feature — definition, the sole implementation,
+    /// the sole reference, the sole caller. Keeping it in one place is what
+    /// makes non-`file://` schemes, container path translation and the
+    /// large-file encoding prompt behave identically for all of them instead
+    /// of only for go-to-definition, which is where they were first fixed.
+    ///
+    /// Returns [`LspJump::Handled`] when nothing was opened; in that case a
+    /// status message explaining why is already set, so callers should not
+    /// report success.
+    pub(crate) fn jump_to_lsp_location(&mut self, location: &lsp_types::Location) -> LspJump {
         // Some servers point definitions at documents that have no
         // on-disk source: slangd sends `slang-synth://core/core.builtin`
         // for a builtin like `float3`, jdtls sends `jdt://…` for
@@ -311,7 +344,7 @@ impl Editor {
                         server_name,
                     },
                 );
-                return Ok(());
+                return LspJump::Handled;
             }
 
             // No provider: log a warning and show a message that names the
@@ -322,7 +355,7 @@ impl Editor {
                 uri
             );
             self.set_status_message(t!("lsp.definition_external_uri", uri = &uri).to_string());
-            return Ok(());
+            return LspJump::Handled;
         }
 
         // Resolve the URI to a buffer. `open_lsp_uri_target` handles
@@ -344,7 +377,7 @@ impl Editor {
                         t!("file.error_opening", error = e.to_string()).to_string(),
                     );
                 }
-                return Ok(());
+                return LspJump::Handled;
             }
         };
 
@@ -402,16 +435,11 @@ impl Editor {
             .get(&buffer_id)
             .and_then(|s| s.buffer.file_path().map(|p| p.display().to_string()))
             .unwrap_or_default();
-        self.active_window_mut().status_message = Some(
-            t!(
-                "lsp.jumped_to_definition",
-                path = display_path,
-                line = line + 1
-            )
-            .to_string(),
-        );
 
-        Ok(())
+        LspJump::Jumped {
+            path: display_path,
+            line,
+        }
     }
 
     /// Dispatch an exclusive LSP feature request to the first handle that allows the feature.
@@ -1633,6 +1661,210 @@ impl Editor {
         Ok(())
     }
 
+    /// Request the incoming call hierarchy ("show callers") at the cursor.
+    ///
+    /// Find-references answers "where is this name mentioned" — declarations,
+    /// overrides and, on some servers, comments. Callers answers "who actually
+    /// invokes this", which is the question you have when reading unfamiliar
+    /// code, and no amount of filtering the references list produces it.
+    pub(crate) fn request_show_callers(&mut self) -> AnyhowResult<()> {
+        let cursor_pos = self.active_cursors().primary().position;
+        let (line, character) = self
+            .active_state()
+            .buffer
+            .position_to_lsp_position(cursor_pos);
+
+        let buffer_id = self.active_buffer();
+        let request_id = self.active_window_mut().next_lsp_request_id;
+
+        let sent = self
+            .with_lsp_for_buffer(
+                buffer_id,
+                LspFeature::CallHierarchy,
+                |handle, uri, _language| {
+                    let result = handle.incoming_calls(
+                        request_id,
+                        uri.as_uri().clone(),
+                        line as u32,
+                        character as u32,
+                    );
+                    if result.is_ok() {
+                        tracing::info!(
+                            "Requested incoming calls at {}:{}:{}",
+                            uri.as_str(),
+                            line,
+                            character
+                        );
+                    }
+                    result.is_ok()
+                },
+            )
+            .unwrap_or(false);
+
+        if sent {
+            self.active_window_mut().next_lsp_request_id += 1;
+            self.active_window_mut().pending_incoming_calls_request = Some(request_id);
+            // Two sequential round trips against a large project take long
+            // enough that silence reads as a dropped keystroke.
+            self.set_status_message(t!("lsp.finding_callers").to_string());
+        } else {
+            self.set_status_message(t!("lsp.no_call_hierarchy").to_string());
+        }
+
+        Ok(())
+    }
+
+    /// Handle an incoming-calls ("show callers") response from the LSP.
+    ///
+    /// One call site jumps; several open the picker. The call sites are moved
+    /// straight into the prompt's suggestion list rather than being cached
+    /// alongside it, so the whole result set is freed when the prompt closes
+    /// and nothing survives between invocations.
+    pub(crate) fn handle_incoming_calls_response(
+        &mut self,
+        request_id: u64,
+        symbol: String,
+        call_sites: Vec<crate::services::async_bridge::CallSite>,
+    ) -> AnyhowResult<()> {
+        if self.active_window_mut().pending_incoming_calls_request != Some(request_id) {
+            tracing::debug!("Ignoring stale incoming-calls response: {}", request_id);
+            return Ok(());
+        }
+        self.active_window_mut().pending_incoming_calls_request = None;
+
+        if call_sites.is_empty() {
+            self.set_status_message(if symbol.is_empty() {
+                t!("lsp.no_callable_symbol").to_string()
+            } else {
+                t!("lsp.no_callers", symbol = &symbol).to_string()
+            });
+            return Ok(());
+        }
+
+        if call_sites.len() == 1 {
+            let site = &call_sites[0];
+            let position = lsp_types::Position {
+                line: site.line,
+                character: site.character,
+            };
+            let location = lsp_types::Location {
+                uri: site.uri.clone(),
+                range: lsp_types::Range {
+                    start: position,
+                    end: position,
+                },
+            };
+            if let LspJump::Jumped { path, line } = self.jump_to_lsp_location(&location) {
+                self.set_status_message(
+                    t!("lsp.jumped_to_caller", path = path, line = line + 1).to_string(),
+                );
+            }
+            return Ok(());
+        }
+
+        let count = call_sites.len();
+        let suggestions = self.call_sites_to_suggestions(call_sites);
+
+        // Every row already failed to resolve to a host path — the callers are
+        // all in documents this side cannot open. Say so rather than opening an
+        // empty picker.
+        if suggestions.is_empty() {
+            self.set_status_message(t!("lsp.callers_unreachable", symbol = &symbol).to_string());
+            return Ok(());
+        }
+
+        self.set_status_message(
+            t!("lsp.found_callers", count = count, symbol = &symbol).to_string(),
+        );
+        self.active_window_mut().prompt = Some(Prompt::with_suggestions(
+            t!("lsp.callers_prompt", symbol = &symbol).to_string(),
+            PromptType::LspCallers,
+            suggestions,
+        ));
+
+        Ok(())
+    }
+
+    /// Turn call sites into picker rows.
+    ///
+    /// The row text is the caller (`MemberService.GetInsertData`) because that
+    /// is what the eye scans for; the path and line go in the description,
+    /// which the fuzzy filter also matches, so typing part of a file name
+    /// narrows the list just as typing part of a caller's name does.
+    ///
+    /// Sites whose URI has no host-side path are dropped: they cannot be
+    /// opened, and a row that does nothing when confirmed is worse than an
+    /// absent one.
+    fn call_sites_to_suggestions(
+        &self,
+        call_sites: Vec<crate::services::async_bridge::CallSite>,
+    ) -> Vec<crate::input::commands::Suggestion> {
+        let translation = self.authority().path_translation.clone();
+        // `working_dir()` can be a Windows verbatim path (`\\?\C:\…`) while a
+        // path decoded from a `file://` URI never is. `strip_prefix` compares
+        // components, and `VerbatimDisk` != `Disk`, so without normalizing
+        // both sides every row falls back to its full absolute path — which
+        // is unreadable in the picker and, because the fuzzy filter also
+        // matches descriptions, lets a query match rows via the shared
+        // directory prefix rather than the file the user typed.
+        let working_dir =
+            crate::services::terminal::manager::strip_verbatim_prefix(self.working_dir())
+                .into_owned();
+
+        let mut rows: Vec<(String, usize, crate::input::commands::Suggestion)> = call_sites
+            .into_iter()
+            .filter_map(|site| {
+                let wire = crate::app::types::LspUri::from_wire(site.uri);
+                let host_path = wire.to_host_path(translation.as_ref())?;
+                let host_path =
+                    crate::services::terminal::manager::strip_verbatim_prefix(&host_path)
+                        .into_owned();
+
+                let display_path = host_path
+                    .strip_prefix(&working_dir)
+                    .unwrap_or(&host_path)
+                    .to_string_lossy()
+                    .into_owned();
+
+                let text = if site.container.is_empty() {
+                    site.name
+                } else {
+                    format!("{}.{}", site.container, site.name)
+                };
+
+                // LSP counts from 0; every user-facing coordinate here counts
+                // from 1, including the `path:line:col` the confirm handler
+                // parses back out of `value`.
+                let line = site.line as usize + 1;
+                let column = site.character as usize + 1;
+
+                let suggestion = crate::input::commands::Suggestion {
+                    description_spans: None,
+                    text,
+                    description: Some(format!("{}:{}", display_path, line)),
+                    value: Some(format!(
+                        "{}:{}:{}",
+                        host_path.to_string_lossy(),
+                        line,
+                        column
+                    )),
+                    disabled: false,
+                    keybinding: None,
+                    source: None,
+                };
+                Some((display_path, line, suggestion))
+            })
+            .collect();
+
+        // Grouped by file, in line order within each file — the reading order
+        // of the call sites themselves, which is more useful than the order the
+        // server happened to walk its index in.
+        rows.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
+        rows.into_iter()
+            .map(|(_, _, suggestion)| suggestion)
+            .collect()
+    }
+
     /// Request LSP signature help at current cursor position
     pub(crate) fn request_signature_help(&mut self) {
         // Get the current buffer and cursor position
@@ -2373,6 +2605,20 @@ impl Editor {
             return Ok(());
         }
 
+        // A picker with one row is a keystroke asking a question that has only
+        // one answer, so go straight there. The symbol is dropped here the way
+        // the multi-result path drops it, otherwise it would leak into the
+        // title of the *next* references prompt.
+        if locations.len() == 1 {
+            self.active_window_mut().pending_references_symbol.clear();
+            if let LspJump::Jumped { path, line } = self.jump_to_lsp_location(&locations[0]) {
+                self.set_status_message(
+                    t!("lsp.jumped_to_reference", path = path, line = line + 1).to_string(),
+                );
+            }
+            return Ok(());
+        }
+
         // Convert locations to hook args format. Each `loc.uri` is a
         // wire-side URI from the LSP, so wrap it in [`LspUri`] and run
         // it through the active authority's translation before
@@ -2449,6 +2695,21 @@ impl Editor {
         self.active_window_mut().pending_implementation_request = None;
         if locations.is_empty() {
             self.set_status_message(t!("lsp.no_implementation").to_string());
+            return Ok(());
+        }
+
+        // One implementation is the overwhelmingly common case for an
+        // interface method with a single implementor: jump instead of asking
+        // the user to confirm the only choice.
+        if locations.len() == 1 {
+            self.active_window_mut()
+                .pending_implementation_symbol
+                .clear();
+            if let LspJump::Jumped { path, line } = self.jump_to_lsp_location(&locations[0]) {
+                self.set_status_message(
+                    t!("lsp.jumped_to_implementation", path = path, line = line + 1).to_string(),
+                );
+            }
             return Ok(());
         }
 

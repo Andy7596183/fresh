@@ -1895,6 +1895,11 @@
           "const": "references"
         },
         {
+          "description": "Call hierarchy — prepare plus incoming calls (exclusive)",
+          "type": "string",
+          "const": "call_hierarchy"
+        },
+        {
           "description": "Document formatting and range formatting (exclusive)",
           "type": "string",
           "const": "format"

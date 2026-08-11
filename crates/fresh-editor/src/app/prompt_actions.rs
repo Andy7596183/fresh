@@ -226,6 +226,22 @@ impl Editor {
                     self.open_file_with_jump(resolved, line, column);
                 }
             }
+            PromptType::LspCallers => {
+                // `confirm_prompt` resolved `input` to the selected call
+                // site's `value` ("path:line:col") before taking the prompt,
+                // so the row's own location is all that is needed here.
+                use crate::input::quick_open::parse_path_line_col;
+                let (path_str, line, column) = parse_path_line_col(&input);
+                if !path_str.is_empty() {
+                    let expanded = expand_tilde(&path_str);
+                    let resolved = if expanded.is_absolute() {
+                        normalize_path(&expanded)
+                    } else {
+                        normalize_path(&self.working_dir().join(&expanded))
+                    };
+                    self.open_file_with_jump(resolved, line, column);
+                }
+            }
             PromptType::SetBackgroundFile => {
                 if let Err(e) = self.load_ansi_background(&input) {
                     self.set_status_message(

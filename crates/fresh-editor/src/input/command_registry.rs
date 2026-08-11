@@ -1275,6 +1275,7 @@ mod tests {
             ("Show Hover Info", Action::LspHover),
             ("Find References", Action::LspReferences),
             ("Go to Implementation", Action::LspImplementation),
+            ("Show Callers", Action::LspShowCallers),
             // Help commands
             ("Show Manual", Action::ShowHelp),
             ("Show Keyboard Shortcuts", Action::ShowKeyboardShortcuts),

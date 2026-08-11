@@ -154,6 +154,8 @@ pub mod lsp_order;
 pub mod lsp_popup_focus_keybinding;
 pub mod lsp_publish_diagnostics_capability;
 pub mod lsp_server_lifecycle_cleanup;
+pub mod lsp_show_callers;
+pub mod lsp_single_result_jump;
 pub mod lsp_stop_stale_indicator;
 pub mod lsp_toggle_desync;
 pub mod lsp_unified_code_actions;

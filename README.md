@@ -51,7 +51,7 @@ See more feature demos: [Editing](https://getfresh.dev/docs/blog/editing) (searc
 | **Search & Replace** | incremental search, find in selection, query replace, git grep |
 | **Navigation** | go to line/bracket, word movement, position history, bookmarks, error navigation |
 | **Views & Layout** | split panes, line numbers, line wrap, backgrounds, markdown preview |
-| **Language Server (LSP)** | go to definition, references, hover, code actions, rename, diagnostics, autocompletion |
+| **Language Server (LSP)** | go to definition, references, implementations, callers (call hierarchy), hover, code actions, rename, diagnostics, autocompletion |
 | **Productivity** | command palette, menu bar, keyboard macros, git log, diagnostics panel |
 | **Multitasking (Orchestrator)** | one workspace per git worktree, terminals and long-running commands per workspace, coding agents (claude, codex, opencode, aider) with resumable sessions, dock switcher, remote/SSH workspaces |
 | **Extensibility** | TypeScript plugins (sandboxed QuickJS), color highlighter, TODO highlighter, merge conflicts, path complete, keymaps |

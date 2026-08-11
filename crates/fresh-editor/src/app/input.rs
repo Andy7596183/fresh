@@ -1035,6 +1035,7 @@ impl Editor {
             | Action::LspGotoDefinition
             | Action::LspReferences
             | Action::LspImplementation
+            | Action::LspShowCallers
             | Action::LspHover
             | Action::None => {
                 // Don't cancel for LSP actions or no-op
@@ -1911,6 +1912,9 @@ impl Editor {
             }
             Action::LspImplementation => {
                 self.request_implementation()?;
+            }
+            Action::LspShowCallers => {
+                self.request_show_callers()?;
             }
             Action::LspSignatureHelp => {
                 self.request_signature_help();

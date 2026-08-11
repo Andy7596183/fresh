@@ -5,11 +5,17 @@ Fresh has native support for the Language Server Protocol (LSP), providing featu
 *   **Real-time diagnostics:** See errors and warnings in your code as you type.
 *   **Code completion:** Auto-imports are applied when you accept a completion. Fresh also provides [basic buffer-word completions](./editing.md#basic-completions) without an LSP.
 *   **Code actions:** Quick fixes, refactorings, and server-initiated file create/rename/delete, all through a single popup that merges actions from every configured server.
-*   **Navigation:** Go to Definition (`F12`), Find References (`Shift+F12`), and Go to Implementation (`Ctrl+F12`).
+*   **Navigation:** Go to Definition (`F12`), Find References (`Shift+F12`), Go to Implementation (`Ctrl+F12`), and Show Callers (`Alt+F12`). When a lookup resolves to exactly one place, Fresh jumps straight there instead of opening a one-row picker.
 *   **Hover, rename, and signature help.**
 *   **Formatting:** "Format Buffer" from the command palette formats the whole file with the configured external formatter, falling back to LSP formatting when none is set. With an active selection it formats only that range via the language server's range formatting (`textDocument/rangeFormatting`) when the server supports it, matching VS Code's "Format Selection".
 
 All LSP operations are available as palette commands (search for "LSP"). Use the [Keybinding Editor](./keybinding-editor.md) to see or change the keys bound to each one.
+
+## Show Callers
+
+**Show Callers** (`Alt+F12`) answers "who invokes this?" using the language server's call hierarchy — `textDocument/prepareCallHierarchy` followed by `callHierarchy/incomingCalls`, one level deep. It is a different question from Find References, which reports every mention of the name: declarations, overrides, and in some servers comments and string literals.
+
+The picker lists one row per call site, labelled with the calling function and its type, and filters as you type against both the caller's name and the calling file's path. Servers that don't advertise `callHierarchyProvider` report that no call hierarchy is available for the buffer.
 
 ## Status Bar
 

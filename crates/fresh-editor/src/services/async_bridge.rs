@@ -18,6 +18,30 @@ use lsp_types::{
 use serde_json::Value;
 use std::sync::mpsc;
 
+/// One place in the code that calls a symbol, as reported by
+/// `callHierarchy/incomingCalls`.
+///
+/// A call site is *not* a [`Location`]: the useful label ("which function is
+/// this call inside") lives on the enclosing `CallHierarchyItem` rather than on
+/// the range, so the two are paired here. Only the fields the picker actually
+/// renders are kept — the server's `data`, `tags`, `kind` and full `range` are
+/// dropped on the LSP thread, which is what keeps a thousand call sites cheap.
+#[derive(Debug, Clone)]
+pub struct CallSite {
+    /// The calling function's name, e.g. `GetInsertData`.
+    pub name: String,
+    /// The container the caller lives in as the server described it, already
+    /// shortened to its last segment (`Foo.Bar.Baz` → `Baz`). Empty when the
+    /// server sends no detail.
+    pub container: String,
+    /// File containing the call.
+    pub uri: lsp_types::Uri,
+    /// 0-indexed line of the call, LSP convention.
+    pub line: u32,
+    /// 0-indexed UTF-16 offset of the call, LSP convention.
+    pub character: u32,
+}
+
 /// Semantic token responses grouped by request type.
 #[derive(Debug)]
 pub enum LspSemanticTokensResponse {
@@ -188,6 +212,23 @@ pub enum AsyncMessage {
     LspReferences {
         request_id: u64,
         locations: Vec<Location>,
+    },
+
+    /// LSP incoming-calls response: every place that calls the symbol the
+    /// request was made on.
+    ///
+    /// Already flattened, deduplicated and bounded by the LSP task — the
+    /// server's nested `CallHierarchyIncomingCall` shape (one entry per
+    /// calling *function*, each with N call ranges) is collapsed to one entry
+    /// per call *site* there so the raw response can be dropped on the LSP
+    /// thread instead of being carried across the channel and walked again on
+    /// the render thread.
+    LspIncomingCalls {
+        request_id: u64,
+        /// Name of the symbol the hierarchy was prepared for, for the prompt
+        /// title. Empty when the server prepared nothing.
+        symbol: String,
+        call_sites: Vec<CallSite>,
     },
 
     /// LSP signature help response

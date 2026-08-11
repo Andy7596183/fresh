@@ -14,6 +14,8 @@ For live updates on Fresh, [follow me on X](https://x.com/TheNoamLewis).
 * **Every settings toggle says what it changes** - **Toggle X** = editor-wide, saved to config; **Toggle X (Current Buffer)** = this buffer only. Several toggles gained the missing variant.
 * **Git-gutter hunks and unsaved edits show on the scrollbar** (#2713, requested by @RetributionByRevenue).
 * **The Orchestrator dock has a close button** and a **View → Orchestrator Dock** menu row.
+* **Show Callers** (`Alt+F12`) - "who invokes this?", answered by the language server's call hierarchy rather than by filtering a references list. Completes the `F12` family alongside definition, references and implementation.
+* **A lookup with one answer jumps straight there** - go to implementation, find references and show callers no longer open a one-row picker asking you to confirm the only choice.
 * **Thrift syntax highlighting** (#2884, by @asukaminato0721).
 
 ### Bug Fixes

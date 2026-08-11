@@ -1193,6 +1193,13 @@ static COMMAND_DEFS: &[CommandDef] = &[
         custom_contexts: &[],
     },
     CommandDef {
+        name_key: "cmd.show_callers",
+        desc_key: "cmd.show_callers_desc",
+        action: || Action::LspShowCallers,
+        contexts: &[Normal],
+        custom_contexts: &[],
+    },
+    CommandDef {
         name_key: "cmd.show_signature_help",
         desc_key: "cmd.show_signature_help_desc",
         action: || Action::LspSignatureHelp,
